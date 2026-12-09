@@ -171,7 +171,8 @@ Registry probes returned `true` / `false` / `true` via `cast call`.
 - **Deploy tx:** [`0x38d98adb6276b44fe066bb5af89365e8d95c17504a076797372f157801adad48`](https://atlantic.pharosscan.xyz/tx/0x38d98adb6276b44fe066bb5af89365e8d95c17504a076797372f157801adad48) — block 34278137, 2026-12-10 ~04:58 WIB, gas 3,236,906 @ ~1 gwei (~0.00324 PHRS)
 - **Constructor:** owner = voucher signer = `0xC925554d4f63495aBc6C9F09d61A64549aC2735E`, period 86400s, cooldown 60s, maxReservePerTx 0.01 PHRS, maxValuePerTx 0
 - **Verified live:** code present; `owner()` / `voucherSigner()` as above; `supportsInterface(0x1e0cf379)` = true, `supportsInterface(0xffffffff)` = false
-- **Status:** deployed, **not yet funded** — the SponsorRegistry vault needs ~400 PROS locked above the water level (20 gwei cap) before it can sponsor. Track 1 funding requested from Pharos (see below); until funded, configure allowlist/quota locally and prove boundaries against ChallengeSponsor.
+- **Status:** deployed, **not yet funded** — the SponsorRegistry vault needs ~400 PROS locked above the water level (20 gwei cap) before it can sponsor. Track 1 funding requested from Pharos (email sent 2026-12-10 ~05:08 WIB, team `forbidden`); until funded, configure allowlist/quota locally and prove boundaries against ChallengeSponsor.
+- **Configured 2026-12-10 ~05:08 WIB:** ReferenceApp `run(uint256)` allowlisted — [`0x4124849105b03b32fe017fc14475a36fe766a8206af64f1af2f3ea0b90b25ca0`](https://atlantic.pharosscan.xyz/tx/0x4124849105b03b32fe017fc14475a36fe766a8206af64f1af2f3ea0b90b25ca0), selector `0xa444f5e9`, gas cap 200,000 (verified live: `allowed` = true). Sender quotas not set yet — no funded senders until the vault is funded.
 
 > Note: `forge script --rpc-url https://atlantic.dplabs-internal.com` (dry run)
 > fails against the public RPC with `PARAM_VERIFY_ERROR: failed to parse block hash

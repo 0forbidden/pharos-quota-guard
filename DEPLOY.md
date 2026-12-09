@@ -68,7 +68,11 @@ Notes:
 1. `cast send <guard> "setAllowed(address,bytes4,bool,uint256)" <target> <selector> true <gasCap>`
    for each permitted (target, selector) — e.g. the reference app
    `ReferenceCounter.execute(uint)` once its address arrives with the
-   sponsorship email.
+   sponsorship email. **DONE 2026-12-10 ~05:08 WIB:** ReferenceApp
+   `0x8C8bd92385A2945b1C9Dc3e6E33b4b24E09c0983`, `run(uint256)` selector
+   `0xa444f5e9`, gas cap 200,000 — tx
+   `0x4124849105b03b32fe017fc14475a36fe766a8206af64f1af2f3ea0b90b25ca0`,
+   verified `allowed` = true.
 2. `setSenderQuota(sender, quotaWei)` per funded sender.
 3. Fund the SponsorRegistry vault via `lock()` / `lockFor()` — the
    Registry probes `supportsInterface(0x1e0cf379)` on deposit.
