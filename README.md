@@ -246,8 +246,9 @@ satisfies.)
   tx [`0x65013972e722a21feba73522ff435a31fcf226d7306a7f53a522e5a110c7e484`](https://atlantic.pharosscan.xyz/tx/0x65013972e722a21feba73522ff435a31fcf226d7306a7f53a522e5a110c7e484),
   `allowed` = true. `supportsInterface(0x1e0cf379)` = true, `0xffffffff` = false.
 - **Status:** deployed + configured, **awaiting vault funding** (~205 PROS at the
-  10 gwei cap). Sender quotas are set once senders are funded. Source verification
-  on atlantic.pharosscan.xyz in progress.
+  10 gwei cap). Sender quotas are set once senders are funded. Source verified on
+  atlantic.pharosscan.xyz 2026-12-11 (Exact Match, solc v0.8.30, optimization off):
+  [contract page](https://atlantic.pharosscan.xyz/address/0xa438cebe0dE7ECF6b35766CeddB6235d28578e37#code).
 
 ### v1 — superseded
 
