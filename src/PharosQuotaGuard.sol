@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {ISponsor} from "./interfaces/ISponsor.sol";
+import {ISponsor, ISponsorRegistry} from "./interfaces/ISponsor.sol";
 
 /// @title PharosQuotaGuard
 /// @notice Track 1 sponsor policy contract for the "Build Gasless on Pharos" challenge.
 /// @dev Implements the 8-field `ISponsor.willPay(PaymentContext)` interface (selector
-///      0x1e0cf379, ERC-165 id 0x1e0cf379) on Pharos Atlantic Testnet (chain id 688689).
+///      0x1e0cf379, ERC-165 id 0x1e0cf379) on Pharos Atlantic Testnet (chain id 688689),
+///      wired to SponsorRegistry so the owner can set the vault gas-price cap, lock
+///      funds, and exit the vault. Without that wiring any PROS locked for this
+///      address would be unusable and permanently trapped.
 ///
 ///      Policy, in order of checks (cheapest first):
 ///        1. not paused
@@ -18,22 +21,32 @@ import {ISponsor} from "./interfaces/ISponsor.sol";
 ///        7. gasLimit within the per-selector cap
 ///        8. worst-case reserve (gasLimit * maxFeePerGas) within the global per-tx cap
 ///        9. EIP-712 voucher in payerData (when vouchers are required)
-///       10. per-sender cooldown elapsed
-///       11. per-sender quota for the current time-window budget not exceeded
+///       10. per-sender call count for the current epoch below the per-epoch cap
+///       11. per-sender quota for the current epoch not exceeded
 ///
 ///      On approval the worst-case reserve is debited from the sender's quota for the
-///      current period, the cooldown timestamp is set, the voucher nonce is consumed,
-///      and a SponsoredApproved event is emitted. The debit uses gasLimit * maxFeePerGas
-///      as a conservative upper bound: live measurements on Atlantic (2026-12-09) show
-///      the protocol settles gasUsed * effectiveGasPrice and the sponsor reserves
-///      gasLimit * effectiveGasPrice (~1 gwei), so the on-chain debit is deliberately
-///      pessimistic relative to actual settlement.
+///      current epoch, the sender's call count is incremented, the voucher nonce is
+///      consumed, and a SponsoredApproved event is emitted. The debit uses
+///      gasLimit * maxFeePerGas as a conservative upper bound: live measurements on
+///      Atlantic (2026-12-09) show the protocol settles gasUsed * effectiveGasPrice
+///      and the sponsor reserves gasLimit * effectiveGasPrice (~1 gwei), so the
+///      on-chain debit is deliberately pessimistic relative to actual settlement.
+///
+///      Determinism / parallelism (per the starter kit's SPONSOR_POLICY_NOTES.md):
+///      willPay reads no block time, block height, or block hash, and makes no
+///      external calls, so the mempool check and block execution reach the same
+///      decision. Quota windows are owner-bumped epochs, not time windows. Every
+///      write inside willPay touches only the sender's own storage slots
+///      (senderState[sender], voucherNonce[sender]) — there is no shared slot
+///      (no reentrancy status word, no global counter) that would serialize all
+///      sponsored transactions through this payer under Atlantic's parallel
+///      scheduler. A sender's own transactions are already ordered by nonce.
 ///
 ///      All policy rejections return `false` (never revert), so a rejected sponsored
 ///      transaction can still be included on-chain with status 0 and charged to the
 ///      sender — the sender-pays boundary case the challenge asks to demonstrate.
 ///      Rejection also rolls back the authorization frame, so no state is written on
-///      the reject path: quota, cooldown and voucher nonces are only touched on approve.
+///      the reject path: quota, call count and voucher nonces are only touched on approve.
 ///
 ///      The contract also implements IERC165 exactly as SponsorRegistry probes it:
 ///      supportsInterface(0x01ffc9a7) == true, supportsInterface(0xffffffff) == false,
@@ -58,27 +71,39 @@ contract PharosQuotaGuard is ISponsor {
         ReserveCapExceeded,
         VoucherRequired,
         VoucherMismatch,
-        VoucherExpired,
+        VoucherWrongEpoch,
         VoucherNonceUsed,
         BadSignature,
-        CooldownActive,
+        CallCapReached,
         QuotaExceeded
     }
 
     /// @notice Off-chain authorization carried in PaymentContext.payerData.
     /// @dev payerData MUST be exactly abi.encode(Voucher) — 8 words, 256 bytes, all
     ///      static fields so a malformed payerData can be rejected without reverting.
-    ///      The voucher binds sender + target + selector + expiry + a per-sender
-    ///      nonce, and is signed over the EIP-712 domain of this contract.
+    ///      The voucher binds sender + target + selector + epoch + a per-sender
+    ///      nonce, and is signed over the EIP-712 domain of this contract. It is
+    ///      valid only in the epoch it names, so bumping the epoch revokes every
+    ///      outstanding voucher at once.
     struct Voucher {
         address sender;
         address target;
         bytes4 selector;
-        uint256 expiry;
+        uint256 epoch;
         uint256 nonce;
         bytes32 r;
         bytes32 s;
         uint8 v;
+    }
+
+    /// @notice Per-sender quota accounting for one epoch.
+    /// @dev Lives entirely in the sender's own slots. When `epoch` is stale
+    ///      (not the contract's current epoch) the counters count as zero and
+    ///      are reset lazily on the sender's next approval.
+    struct SenderState {
+        uint256 epoch;
+        uint256 consumedWei;
+        uint256 callCount;
     }
 
     /// @dev Read-only evaluation result shared by willPay and evaluate().
@@ -87,8 +112,8 @@ contract PharosQuotaGuard is ISponsor {
         address target;
         bytes4 selector;
         uint256 reserve;
-        uint256 period;
         uint256 effectiveSpent;
+        uint256 effectiveCalls;
     }
 
     // -------------------------------------------------------------------------
@@ -98,7 +123,7 @@ contract PharosQuotaGuard is ISponsor {
     bytes32 private constant _DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant _VOUCHER_TYPEHASH =
-        keccak256("Voucher(address sender,address target,bytes4 selector,uint256 expiry,uint256 nonce)");
+        keccak256("Voucher(address sender,address target,bytes4 selector,uint256 epoch,uint256 nonce)");
     bytes32 private constant _EIP712_NAME_HASH = keccak256(bytes("PharosQuotaGuard"));
     bytes32 private constant _EIP712_VERSION_HASH = keccak256(bytes("1"));
 
@@ -108,9 +133,6 @@ contract PharosQuotaGuard is ISponsor {
     /// @dev ERC-165 interface ids probed by SponsorRegistry on deposit / top-up.
     bytes4 private constant _INTERFACE_ID_ERC165 = 0x01ffc9a7;
     bytes4 private constant _INTERFACE_ID_ISPONSOR = 0x1e0cf379;
-
-    uint256 private constant _NOT_ENTERED = 1;
-    uint256 private constant _ENTERED = 2;
 
     // -------------------------------------------------------------------------
     // Events
@@ -123,12 +145,12 @@ contract PharosQuotaGuard is ISponsor {
         uint256 reserveWei,
         uint256 remainingQuotaWei,
         uint256 voucherNonce,
-        uint256 period
+        uint256 epoch
     );
     event AllowlistUpdated(address indexed target, bytes4 indexed selector, bool allowed, uint256 gasCap);
     event SenderQuotaUpdated(address indexed sender, uint256 quotaWei);
-    event PeriodSecondsUpdated(uint256 periodSeconds);
-    event CooldownSecondsUpdated(uint256 cooldownSeconds);
+    event EpochBumped(uint256 epoch);
+    event MaxCallsPerEpochUpdated(uint256 maxCallsPerEpoch);
     event MaxReservePerTxUpdated(uint256 maxReserveWei);
     event MaxValuePerTxUpdated(uint256 maxValueWei);
     event VoucherSignerUpdated(address indexed signer);
@@ -136,18 +158,28 @@ contract PharosQuotaGuard is ISponsor {
     event Paused(address indexed account);
     event Unpaused(address indexed account);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    // Vault events are owner-path only; willPay never emits them.
+    event VaultMaxGasPriceSet(uint256 priceWei);
+    event VaultFunded(uint256 amountWei, uint256 lockedWei);
+    event VaultExitRequested(uint256 amountWei);
+    event VaultExitClaimed(uint256 amountWei);
+    event Swept(address indexed to, uint256 amountWei);
 
     // -------------------------------------------------------------------------
     // Storage
     // -------------------------------------------------------------------------
 
+    /// @notice SponsorRegistry vault this payer is wired to (immutable).
+    ISponsorRegistry public immutable registry;
+
     address public owner;
     bool public paused;
 
-    /// @notice Length of one quota budget window in seconds (default 1 day).
-    uint256 public periodSeconds;
-    /// @notice Minimum seconds between two sponsored txs from the same sender.
-    uint256 public cooldownSeconds;
+    /// @notice Current quota epoch. Only ever read inside willPay; the owner
+    ///         bumps it to reset every sender's quota and call count at once.
+    uint256 public epoch;
+    /// @notice Max sponsored calls per sender per epoch (0 = cap disabled).
+    uint256 public maxCallsPerEpoch;
     /// @notice Global cap on the worst-case reserve (gasLimit * maxFeePerGas) per tx.
     uint256 public maxReservePerTx;
     /// @notice Cap on call value per sponsored tx (default 0: value transfer forbidden).
@@ -163,21 +195,16 @@ contract PharosQuotaGuard is ISponsor {
     mapping(address => mapping(bytes4 => bool)) public allowed;
     /// @notice selectorGasCap[target][selector] — max gasLimit per call.
     mapping(address => mapping(bytes4 => uint256)) public selectorGasCap;
-    /// @notice senderQuota[sender] — worst-case reserve budget per period, in wei.
+    /// @notice senderQuota[sender] — worst-case reserve budget per epoch, in wei.
     mapping(address => uint256) public senderQuota;
 
-    /// @notice spentInPeriod[sender] — reserve debited in spentPeriod[sender].
-    mapping(address => uint256) public spentInPeriod;
-    /// @notice spentPeriod[sender] — period id the spentInPeriod value belongs to.
-    mapping(address => uint256) public spentPeriod;
-    /// @notice lastSponsoredAt[sender] — timestamp of the sender's last approved tx.
-    mapping(address => uint256) public lastSponsoredAt;
+    /// @notice senderState[sender] — epoch-tagged quota debit + call count.
+    mapping(address => SenderState) public senderState;
     /// @notice voucherNonce[sender] — next voucher nonce the sender must present.
     mapping(address => uint256) public voucherNonce;
 
     bytes32 private immutable _cachedDomainSeparator;
     uint256 private immutable _cachedChainId;
-    uint256 private _status;
 
     // -------------------------------------------------------------------------
     // Modifiers
@@ -188,43 +215,37 @@ contract PharosQuotaGuard is ISponsor {
         _;
     }
 
-    modifier nonReentrant() {
-        require(_status != _ENTERED, "PharosQuotaGuard: reentrant call");
-        _status = _ENTERED;
-        _;
-        _status = _NOT_ENTERED;
-    }
-
     // -------------------------------------------------------------------------
     // Constructor
     // -------------------------------------------------------------------------
 
     /// @param _owner Admin of this sponsor.
     /// @param _voucherSigner EIP-712 voucher signer (may be the owner or a backend).
-    /// @param _periodSeconds Quota window length, seconds (e.g. 86400 for 1 day).
-    /// @param _cooldownSeconds Minimum seconds between sponsored txs per sender.
+    /// @param _registry SponsorRegistry vault address (Atlantic:
+    ///        0x6971878d08a820dcd2ac83a879752788ade4f6c5).
+    /// @param _maxCallsPerEpoch Per-sender call cap per epoch (0 = disabled).
     /// @param _maxReservePerTxWei Global per-tx worst-case reserve cap, wei.
     /// @param _maxValuePerTxWei Per-tx call value cap, wei (0 = no value transfer).
     constructor(
         address _owner,
         address _voucherSigner,
-        uint256 _periodSeconds,
-        uint256 _cooldownSeconds,
+        address _registry,
+        uint256 _maxCallsPerEpoch,
         uint256 _maxReservePerTxWei,
         uint256 _maxValuePerTxWei
     ) {
         require(_owner != address(0), "PharosQuotaGuard: owner is zero");
         require(_voucherSigner != address(0), "PharosQuotaGuard: signer is zero");
-        require(_periodSeconds > 0, "PharosQuotaGuard: period is zero");
+        require(_registry != address(0), "PharosQuotaGuard: registry is zero");
 
         owner = _owner;
         voucherSigner = _voucherSigner;
-        periodSeconds = _periodSeconds;
-        cooldownSeconds = _cooldownSeconds;
+        registry = ISponsorRegistry(_registry);
+        maxCallsPerEpoch = _maxCallsPerEpoch;
         maxReservePerTx = _maxReservePerTxWei;
         maxValuePerTx = _maxValuePerTxWei;
         vouchersRequired = true;
-        _status = _NOT_ENTERED;
+        // epoch starts at 0.
 
         _cachedChainId = block.chainid;
         _cachedDomainSeparator = _buildDomainSeparator();
@@ -239,20 +260,25 @@ contract PharosQuotaGuard is ISponsor {
     /// @dev Returns false (never reverts) on any policy rejection, so the
     ///      authorization frame is rolled back and the tx may be included with
     ///      status 0 charged to the sender. On approval, writes persist even if
-    ///      the tx body later reverts.
-    function willPay(PaymentContext calldata ctx) external override nonReentrant returns (bool willing) {
+    ///      the tx body later reverts. No external calls and no block-time reads:
+    ///      the decision is deterministic, and every write touches only the
+    ///      sender's own slots, so concurrent sponsored txs do not serialize.
+    function willPay(PaymentContext calldata ctx) external override returns (bool willing) {
         CheckResult memory c = _evaluate(ctx, true);
         if (c.reason != RejectReason.None) return false;
 
         // --- Approve: all writes happen here, and only here. ---
-        uint256 period = c.period;
-        if (spentPeriod[ctx.sender] != period) {
-            spentPeriod[ctx.sender] = period;
-            spentInPeriod[ctx.sender] = c.reserve;
+        // Only the sender's own slots are written (senderState + voucherNonce).
+        SenderState storage st = senderState[ctx.sender];
+        if (st.epoch != epoch) {
+            // Stale epoch: lazy reset, then debit this tx.
+            st.epoch = epoch;
+            st.consumedWei = c.reserve;
+            st.callCount = 1;
         } else {
-            spentInPeriod[ctx.sender] += c.reserve;
+            st.consumedWei += c.reserve;
+            st.callCount += 1;
         }
-        lastSponsoredAt[ctx.sender] = block.timestamp;
 
         uint256 usedVoucherNonce = 0;
         if (vouchersRequired) {
@@ -260,9 +286,9 @@ contract PharosQuotaGuard is ISponsor {
             voucherNonce[ctx.sender] = usedVoucherNonce + 1;
         }
 
-        uint256 remaining = senderQuota[ctx.sender] - spentInPeriod[ctx.sender];
+        uint256 remaining = senderQuota[ctx.sender] - st.consumedWei;
         emit SponsoredApproved(
-            ctx.sender, c.target, c.selector, c.reserve, remaining, usedVoucherNonce, period
+            ctx.sender, c.target, c.selector, c.reserve, remaining, usedVoucherNonce, epoch
         );
         return true;
     }
@@ -278,7 +304,7 @@ contract PharosQuotaGuard is ISponsor {
     /// @return reason RejectReason (None when approved).
     /// @return reserveWei Worst-case reserve (gasLimit * maxFeePerGas) when approved,
     ///         otherwise the reserve that would have been charged.
-    /// @return remainingQuotaWei Sender quota left in the current period, before this tx.
+    /// @return remainingQuotaWei Sender quota left in the current epoch, before this tx.
     function evaluate(PaymentContext calldata ctx)
         external
         view
@@ -316,15 +342,19 @@ contract PharosQuotaGuard is ISponsor {
         emit SenderQuotaUpdated(sender, quotaWei);
     }
 
-    function setPeriodSeconds(uint256 _periodSeconds) external onlyOwner {
-        require(_periodSeconds > 0, "PharosQuotaGuard: period is zero");
-        periodSeconds = _periodSeconds;
-        emit PeriodSecondsUpdated(_periodSeconds);
+    /// @notice Advance to the next quota epoch: every sender's consumed quota
+    ///         and call count reset (lazily, on their next approval), and every
+    ///         outstanding voucher is revoked. This replaces time-window resets
+    ///         so willPay stays deterministic.
+    function bumpEpoch() external onlyOwner {
+        epoch += 1;
+        emit EpochBumped(epoch);
     }
 
-    function setCooldownSeconds(uint256 _cooldownSeconds) external onlyOwner {
-        cooldownSeconds = _cooldownSeconds;
-        emit CooldownSecondsUpdated(_cooldownSeconds);
+    /// @notice Set the per-sender call cap per epoch (0 disables the cap).
+    function setMaxCallsPerEpoch(uint256 _maxCallsPerEpoch) external onlyOwner {
+        maxCallsPerEpoch = _maxCallsPerEpoch;
+        emit MaxCallsPerEpochUpdated(_maxCallsPerEpoch);
     }
 
     function setMaxReservePerTx(uint256 _maxReservePerTxWei) external onlyOwner {
@@ -365,18 +395,89 @@ contract PharosQuotaGuard is ISponsor {
     }
 
     // -------------------------------------------------------------------------
+    // SponsorRegistry vault (owner only)
+    // -------------------------------------------------------------------------
+
+    /// @notice Set this payer's vault gas-price cap in SponsorRegistry.
+    /// @dev Call before locking funds. Raising the cap also raises the water
+    ///      level the vault must stay above (~205 PROS at 10 gwei, ~45 PROS
+    ///      at 2 gwei). A tx whose maxFeePerGas exceeds the cap is rejected
+    ///      by the node before inclusion.
+    function setVaultMaxGasPrice(uint256 priceWei) external onlyOwner {
+        registry.setMaxGasPrice(priceWei);
+        emit VaultMaxGasPriceSet(priceWei);
+    }
+
+    /// @notice Lock `msg.value` in SponsorRegistry for this payer.
+    /// @dev Set the gas-price cap first (setVaultMaxGasPrice).
+    function fundAndLock() external payable onlyOwner {
+        registry.lockFor{value: msg.value}(address(this));
+        emit VaultFunded(msg.value, registry.lockedBalanceOf(address(this)));
+    }
+
+    /// @notice Start a full vault exit. Sponsorship stops immediately while
+    ///         the exit is pending; claim after the registry delay.
+    function requestVaultExit() external onlyOwner {
+        uint256 amount = registry.lockedBalanceOf(address(this));
+        registry.withdraw(amount);
+        emit VaultExitRequested(amount);
+    }
+
+    /// @notice Claim a matured vault exit and sweep the proceeds to the owner.
+    function claimVaultExit() external onlyOwner {
+        registry.claim();
+        uint256 amount = address(this).balance;
+        _sweep(payable(owner));
+        emit VaultExitClaimed(amount);
+    }
+
+    /// @notice Send any native balance held by this contract to `to`.
+    function sweep(address payable to) external onlyOwner {
+        require(to != address(0), "PharosQuotaGuard: recipient is zero");
+        uint256 amount = address(this).balance;
+        _sweep(to);
+        emit Swept(to, amount);
+    }
+
+    /// @notice PROS locked for this payer in SponsorRegistry.
+    function lockedBalance() external view returns (uint256) {
+        return registry.lockedBalanceOf(address(this));
+    }
+
+    /// @notice Vault snapshot: locked balance, gas-price cap, and any pending
+    ///         exit (amount 0 = none) with the block it becomes claimable.
+    function vaultStatus()
+        external
+        view
+        returns (uint256 lockedWei, uint256 maxGasPriceWei, uint256 pendingExitWei, uint256 exitReadyBlock)
+    {
+        lockedWei = registry.lockedBalanceOf(address(this));
+        maxGasPriceWei = registry.maxGasPriceOf(address(this));
+        (pendingExitWei, exitReadyBlock) = registry.withdrawalOf(address(this));
+    }
+
+    function _sweep(address payable to) internal {
+        uint256 amount = address(this).balance;
+        if (amount == 0) return;
+        (bool ok,) = to.call{value: amount}("");
+        require(ok, "PharosQuotaGuard: transfer failed");
+    }
+
+    /// @dev Receives SponsorRegistry claim proceeds.
+    receive() external payable {}
+
+    // -------------------------------------------------------------------------
     // Internal evaluation
     // -------------------------------------------------------------------------
 
-    /// @dev All policy checks, read-only. `enforceCaller` is true for willPay and
-    ///      false for the off-chain evaluate() preflight helper.
+    /// @dev All policy checks, read-only, no external calls, no block-time reads.
+    ///      `enforceCaller` is true for willPay and false for the off-chain
+    ///      evaluate() preflight helper.
     function _evaluate(PaymentContext calldata ctx, bool enforceCaller)
         internal
         view
         returns (CheckResult memory c)
     {
-        c.period = block.timestamp / periodSeconds;
-
         if (paused) return _reject(c, RejectReason.Paused);
         if (ctx.chainId != block.chainid) return _reject(c, RejectReason.WrongChain);
         if (enforceCaller && msg.sender != ctx.sender) return _reject(c, RejectReason.CallerMismatch);
@@ -406,15 +507,17 @@ contract PharosQuotaGuard is ISponsor {
             if (vr != RejectReason.None) return _reject(c, vr);
         }
 
-        // A sender that never sponsored (lastSponsoredAt == 0) is not in cooldown.
-        // Without the zero guard, a fresh sender would be "cooling down" whenever
-        // block.timestamp < cooldownSeconds (e.g. block.timestamp == 1 in tests).
-        uint256 lastAt = lastSponsoredAt[ctx.sender];
-        if (lastAt != 0 && block.timestamp < lastAt + cooldownSeconds) {
-            return _reject(c, RejectReason.CooldownActive);
+        // A sender whose stored state belongs to a past epoch counts as fresh:
+        // zero consumed, zero calls. The stored counters reset lazily on approval.
+        SenderState storage st = senderState[ctx.sender];
+        if (st.epoch == epoch) {
+            c.effectiveSpent = st.consumedWei;
+            c.effectiveCalls = st.callCount;
         }
 
-        c.effectiveSpent = spentPeriod[ctx.sender] == c.period ? spentInPeriod[ctx.sender] : 0;
+        if (maxCallsPerEpoch != 0 && c.effectiveCalls >= maxCallsPerEpoch) {
+            return _reject(c, RejectReason.CallCapReached);
+        }
         if (c.effectiveSpent + c.reserve > senderQuota[ctx.sender]) {
             return _reject(c, RejectReason.QuotaExceeded);
         }
@@ -440,11 +543,11 @@ contract PharosQuotaGuard is ISponsor {
         if (v.sender != ctx.sender) return RejectReason.VoucherMismatch;
         if (v.target != target) return RejectReason.VoucherMismatch;
         if (v.selector != selector) return RejectReason.VoucherMismatch;
-        if (v.expiry < block.timestamp) return RejectReason.VoucherExpired;
+        if (v.epoch != epoch) return RejectReason.VoucherWrongEpoch;
         if (v.nonce != voucherNonce[ctx.sender]) return RejectReason.VoucherNonceUsed;
 
         bytes32 structHash = keccak256(
-            abi.encode(_VOUCHER_TYPEHASH, v.sender, v.target, v.selector, v.expiry, v.nonce)
+            abi.encode(_VOUCHER_TYPEHASH, v.sender, v.target, v.selector, v.epoch, v.nonce)
         );
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash));
         if (_recover(digest, v.r, v.s, v.v) != voucherSigner) return RejectReason.BadSignature;

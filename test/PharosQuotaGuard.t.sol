@@ -3,9 +3,9 @@ pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
 import {PharosQuotaGuard} from "../src/PharosQuotaGuard.sol";
-import {ISponsor} from "../src/interfaces/ISponsor.sol";
+import {ISponsor, ISponsorRegistry} from "../src/interfaces/ISponsor.sol";
 
-/// @notice Stand-in for the challenge reference app (ReferenceCounter.execute).
+/// @notice Stand-in for the challenge reference app (ReferenceApp.run).
 ///         Positive input succeeds, 0 reverts — mirroring the documented app.
 contract MockTarget {
     uint256 public lastValue;
@@ -26,9 +26,67 @@ contract MockTarget {
     receive() external payable {}
 }
 
+/// @notice Minimal SponsorRegistry stand-in: per-sponsor locked balance and
+///         gas-price cap, all-or-nothing exit with a block delay, claim pays
+///         the pending amount back to the payer.
+contract MockSponsorRegistry is ISponsorRegistry {
+    mapping(address => uint256) internal _locked;
+    mapping(address => uint256) internal _caps;
+    mapping(address => uint256) internal _pendingAmount;
+    mapping(address => uint256) internal _pendingReadyBlock;
+
+    uint256 internal constant DELAY_BLOCKS = 256;
+
+    function lock() external payable override {
+        _locked[msg.sender] += msg.value;
+    }
+
+    function lockFor(address sponsor) external payable override {
+        _locked[sponsor] += msg.value;
+    }
+
+    function lockedBalanceOf(address sponsor) external view override returns (uint256) {
+        return _locked[sponsor];
+    }
+
+    function setMaxGasPrice(uint256 maxGasPrice) external override {
+        _caps[msg.sender] = maxGasPrice;
+    }
+
+    function maxGasPriceOf(address sponsor) external view override returns (uint256) {
+        return _caps[sponsor];
+    }
+
+    function withdraw(uint256 amount) external override {
+        require(amount == _locked[msg.sender], "MockRegistry: full exit only");
+        _locked[msg.sender] = 0;
+        _pendingAmount[msg.sender] = amount;
+        _pendingReadyBlock[msg.sender] = block.number + DELAY_BLOCKS;
+    }
+
+    function claim() external override {
+        uint256 amount = _pendingAmount[msg.sender];
+        require(amount != 0, "MockRegistry: nothing to claim");
+        require(block.number >= _pendingReadyBlock[msg.sender], "MockRegistry: exit not ready");
+        _pendingAmount[msg.sender] = 0;
+        _pendingReadyBlock[msg.sender] = 0;
+        (bool ok,) = payable(msg.sender).call{value: amount}("");
+        require(ok, "MockRegistry: claim transfer failed");
+    }
+
+    function withdrawalOf(address sponsor) external view override returns (uint256 amount, uint256 readyBlock) {
+        return (_pendingAmount[sponsor], _pendingReadyBlock[sponsor]);
+    }
+
+    function getWithdrawDelayBlocks() external pure override returns (uint256) {
+        return DELAY_BLOCKS;
+    }
+}
+
 contract PharosQuotaGuardTest is Test {
     PharosQuotaGuard internal guard;
     MockTarget internal target;
+    MockSponsorRegistry internal registry;
 
     uint256 internal constant SIGNER_PK = 0xA11CE;
     address internal signer;
@@ -36,7 +94,7 @@ contract PharosQuotaGuardTest is Test {
     address internal bob;
 
     bytes32 internal constant VOUCHER_TYPEHASH =
-        keccak256("Voucher(address sender,address target,bytes4 selector,uint256 expiry,uint256 nonce)");
+        keccak256("Voucher(address sender,address target,bytes4 selector,uint256 epoch,uint256 nonce)");
 
     event SponsoredApproved(
         address indexed sender,
@@ -45,18 +103,22 @@ contract PharosQuotaGuardTest is Test {
         uint256 reserveWei,
         uint256 remainingQuotaWei,
         uint256 voucherNonce,
-        uint256 period
+        uint256 epoch
     );
+
+    /// @dev The test contract is the guard owner; it must accept vault sweeps.
+    receive() external payable {}
 
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
         alice = makeAddr("alice");
         bob = makeAddr("bob");
         target = new MockTarget();
+        registry = new MockSponsorRegistry();
 
-        // owner = this test contract, period 1 day, cooldown 60s,
+        // owner = this test contract, max 100 calls/epoch,
         // max reserve 0.01 ether per tx, max value 0.
-        guard = new PharosQuotaGuard(address(this), signer, 86400, 60, 0.01 ether, 0);
+        guard = new PharosQuotaGuard(address(this), signer, address(registry), 100, 0.01 ether, 0);
 
         guard.setAllowed(address(target), MockTarget.execute.selector, true, 200_000);
         guard.setAllowed(address(target), MockTarget.ping.selector, true, 100_000);
@@ -91,12 +153,12 @@ contract PharosQuotaGuardTest is Test {
         address sender_,
         address target_,
         bytes4 selector_,
-        uint256 expiry_,
+        uint256 epoch_,
         uint256 nonce_,
         uint256 pk
     ) internal view returns (bytes memory) {
         bytes32 structHash = keccak256(
-            abi.encode(VOUCHER_TYPEHASH, sender_, target_, selector_, expiry_, nonce_)
+            abi.encode(VOUCHER_TYPEHASH, sender_, target_, selector_, epoch_, nonce_)
         );
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", guard.domainSeparator(), structHash));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
@@ -105,7 +167,7 @@ contract PharosQuotaGuardTest is Test {
                 sender: sender_,
                 target: target_,
                 selector: selector_,
-                expiry: expiry_,
+                epoch: epoch_,
                 nonce: nonce_,
                 r: r,
                 s: s,
@@ -114,11 +176,12 @@ contract PharosQuotaGuardTest is Test {
         );
     }
 
-    /// @dev A fully valid context for alice (voucher nonce read live from the guard).
+    /// @dev A fully valid context for the sender (voucher for the current epoch,
+    ///      nonce read live from the guard).
     function _validCtx(address sender_) internal view returns (ISponsor.PaymentContext memory ctx) {
         ctx = _baseCtx(sender_);
         ctx.payerData = _signVoucher(
-            sender_, address(target), MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(sender_), SIGNER_PK
+            sender_, address(target), MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(sender_), SIGNER_PK
         );
     }
 
@@ -132,6 +195,11 @@ contract PharosQuotaGuardTest is Test {
         return reason;
     }
 
+    function _consumed(address sender_) internal view returns (uint256) {
+        (, uint256 consumedWei,) = guard.senderState(sender_);
+        return consumedWei;
+    }
+
     // -------------------------------------------------------------------------
     // Approve path
     // -------------------------------------------------------------------------
@@ -139,18 +207,18 @@ contract PharosQuotaGuardTest is Test {
     function test_ApproveSuccess_DebitsQuotaAndEmitsEvent() public {
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
         uint256 reserve = 100_000 * 1 gwei; // 0.0001 ether
-        uint256 period = block.timestamp / 86400;
 
         vm.expectEmit(true, true, true, true);
-        emit SponsoredApproved(alice, address(target), MockTarget.execute.selector, reserve, 0.01 ether - reserve, 0, period);
+        emit SponsoredApproved(alice, address(target), MockTarget.execute.selector, reserve, 0.01 ether - reserve, 0, 0);
 
         vm.prank(alice);
         assertTrue(guard.willPay(ctx));
 
-        assertEq(guard.spentInPeriod(alice), reserve);
-        assertEq(guard.spentPeriod(alice), period);
+        (uint256 stateEpoch, uint256 consumedWei, uint256 callCount) = guard.senderState(alice);
+        assertEq(stateEpoch, 0);
+        assertEq(consumedWei, reserve);
+        assertEq(callCount, 1);
         assertEq(guard.voucherNonce(alice), 1);
-        assertEq(guard.lastSponsoredAt(alice), block.timestamp);
     }
 
     function test_EvaluateView_MatchesWillPay() public {
@@ -163,6 +231,19 @@ contract PharosQuotaGuardTest is Test {
         assertEq(remaining, 0.01 ether);
     }
 
+    function test_NoCooldown_ImmediateSecondApproval() public {
+        ISponsor.PaymentContext memory ctx = _validCtx(alice);
+        assertTrue(_willPayAs(alice, ctx));
+
+        // No time passes at all: a fresh voucher approves immediately.
+        ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
+        assertTrue(_willPayAs(alice, ctx2));
+        assertEq(guard.voucherNonce(alice), 2);
+        (, uint256 consumedWei, uint256 callCount) = guard.senderState(alice);
+        assertEq(consumedWei, 2 * 100_000 * 1 gwei);
+        assertEq(callCount, 2);
+    }
+
     // -------------------------------------------------------------------------
     // Reject paths — each asserts willPay returns false AND state is untouched
     // -------------------------------------------------------------------------
@@ -172,7 +253,7 @@ contract PharosQuotaGuardTest is Test {
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.Paused));
         assertFalse(_willPayAs(alice, ctx));
-        assertEq(guard.spentInPeriod(alice), 0);
+        assertEq(_consumed(alice), 0);
         guard.unpause();
     }
 
@@ -230,7 +311,7 @@ contract PharosQuotaGuardTest is Test {
         ctx.calls[0].data = abi.encodeWithSelector(bytes4(0xdeadbeef), 1);
         // Voucher must match the (non-allowlisted) selector to reach the allowlist check.
         ctx.payerData = _signVoucher(
-            alice, address(target), bytes4(0xdeadbeef), block.timestamp + 3600, guard.voucherNonce(alice), SIGNER_PK
+            alice, address(target), bytes4(0xdeadbeef), guard.epoch(), guard.voucherNonce(alice), SIGNER_PK
         );
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.NotAllowlisted));
         assertFalse(_willPayAs(alice, ctx));
@@ -275,7 +356,7 @@ contract PharosQuotaGuardTest is Test {
         ISponsor.PaymentContext memory ctx = _baseCtx(alice);
         // Voucher names bob, context names alice.
         ctx.payerData = _signVoucher(
-            bob, address(target), MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(bob), SIGNER_PK
+            bob, address(target), MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(bob), SIGNER_PK
         );
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherMismatch));
         assertFalse(_willPayAs(alice, ctx));
@@ -285,26 +366,48 @@ contract PharosQuotaGuardTest is Test {
         ISponsor.PaymentContext memory ctx = _baseCtx(alice);
         address other = makeAddr("other-target");
         ctx.payerData = _signVoucher(
-            alice, other, MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(alice), SIGNER_PK
+            alice, other, MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(alice), SIGNER_PK
         );
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherMismatch));
         assertFalse(_willPayAs(alice, ctx));
     }
 
-    function test_RejectVoucherExpired() public {
+    function test_RejectVoucherWrongSelector() public {
+        ISponsor.PaymentContext memory ctx = _baseCtx(alice);
+        // Voucher binds ping, the call is execute.
+        ctx.payerData = _signVoucher(
+            alice, address(target), MockTarget.ping.selector, guard.epoch(), guard.voucherNonce(alice), SIGNER_PK
+        );
+        assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherMismatch));
+        assertFalse(_willPayAs(alice, ctx));
+    }
+
+    function test_RejectVoucherFutureEpoch() public {
         ISponsor.PaymentContext memory ctx = _baseCtx(alice);
         ctx.payerData = _signVoucher(
-            alice, address(target), MockTarget.execute.selector, block.timestamp - 1, guard.voucherNonce(alice), SIGNER_PK
+            alice, address(target), MockTarget.execute.selector, guard.epoch() + 1, guard.voucherNonce(alice), SIGNER_PK
         );
-        assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherExpired));
+        assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherWrongEpoch));
         assertFalse(_willPayAs(alice, ctx));
+    }
+
+    function test_RejectVoucherPastEpoch() public {
+        // Voucher signed for epoch 0; after the bump it is revoked.
+        ISponsor.PaymentContext memory ctx = _validCtx(alice);
+        guard.bumpEpoch();
+        assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherWrongEpoch));
+        assertFalse(_willPayAs(alice, ctx));
+
+        // A voucher for the new current epoch approves.
+        ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
+        assertTrue(_willPayAs(alice, ctx2));
     }
 
     function test_RejectVoucherBadSignature() public {
         ISponsor.PaymentContext memory ctx = _baseCtx(alice);
         uint256 attackerPk = 0xBAD;
         ctx.payerData = _signVoucher(
-            alice, address(target), MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(alice), attackerPk
+            alice, address(target), MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(alice), attackerPk
         );
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.BadSignature));
         assertFalse(_willPayAs(alice, ctx));
@@ -315,20 +418,31 @@ contract PharosQuotaGuardTest is Test {
         assertTrue(_willPayAs(alice, ctx)); // consumes voucher nonce 0
 
         // Same voucher again: nonce 0 is already used.
-        vm.warp(block.timestamp + 61); // move past cooldown so nonce is the binding check
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.VoucherNonceUsed));
         assertFalse(_willPayAs(alice, ctx));
-        assertEq(guard.spentInPeriod(alice), 100_000 * 1 gwei); // no second debit
+        assertEq(_consumed(alice), 100_000 * 1 gwei); // no second debit
     }
 
-    function test_RejectCooldown() public {
-        ISponsor.PaymentContext memory ctx = _validCtx(alice);
-        assertTrue(_willPayAs(alice, ctx));
+    function test_RejectCallCapReached() public {
+        guard.setMaxCallsPerEpoch(2);
+        assertTrue(_willPayAs(alice, _validCtx(alice)));
+        assertTrue(_willPayAs(alice, _validCtx(alice)));
 
-        // Fresh voucher (nonce 1), but still inside the 60s cooldown.
-        ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
-        assertEq(uint8(_reason(ctx2)), uint8(PharosQuotaGuard.RejectReason.CooldownActive));
-        assertFalse(_willPayAs(alice, ctx2));
+        // Third call in the same epoch hits the cap (quota is not the binding check).
+        ISponsor.PaymentContext memory ctx3 = _validCtx(alice);
+        assertEq(uint8(_reason(ctx3)), uint8(PharosQuotaGuard.RejectReason.CallCapReached));
+        assertFalse(_willPayAs(alice, ctx3));
+        (, , uint256 callCount) = guard.senderState(alice);
+        assertEq(callCount, 2);
+    }
+
+    function test_CallCapDisabledWhenZero() public {
+        guard.setMaxCallsPerEpoch(0);
+        for (uint256 i = 0; i < 5; i++) {
+            assertTrue(_willPayAs(alice, _validCtx(alice)));
+        }
+        (, , uint256 callCount) = guard.senderState(alice);
+        assertEq(callCount, 5);
     }
 
     function test_RejectQuotaExceeded() public {
@@ -338,38 +452,84 @@ contract PharosQuotaGuardTest is Test {
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
         assertTrue(_willPayAs(alice, ctx));
 
-        vm.warp(block.timestamp + 61);
         ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
         assertEq(uint8(_reason(ctx2)), uint8(PharosQuotaGuard.RejectReason.QuotaExceeded));
         assertFalse(_willPayAs(alice, ctx2));
-        assertEq(guard.spentInPeriod(alice), 100_000 * 1 gwei);
+        assertEq(_consumed(alice), 100_000 * 1 gwei);
     }
 
     // -------------------------------------------------------------------------
-    // Window rollover / cooldown expiry / voucher rotation
+    // Epoch rollover / stale state / determinism
     // -------------------------------------------------------------------------
 
-    function test_QuotaWindowRollover_ResetsBudget() public {
+    function test_EpochBump_ResetsQuota() public {
         guard.setSenderQuota(alice, 0.00015 ether);
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
         assertTrue(_willPayAs(alice, ctx));
 
-        // Next period: spent resets, the same-sized request approves again.
-        vm.warp(block.timestamp + 86400);
+        // Next epoch: consumed resets, the same-sized request approves again.
+        guard.bumpEpoch();
+        assertEq(guard.epoch(), 1);
         ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
         assertTrue(_willPayAs(alice, ctx2));
-        assertEq(guard.spentInPeriod(alice), 100_000 * 1 gwei);
-        assertEq(guard.spentPeriod(alice), block.timestamp / 86400);
+        (uint256 stateEpoch, uint256 consumedWei, uint256 callCount) = guard.senderState(alice);
+        assertEq(stateEpoch, 1);
+        assertEq(consumedWei, 100_000 * 1 gwei);
+        assertEq(callCount, 1);
     }
 
-    function test_CooldownExpiry_AllowsSecondApproval() public {
+    function test_EpochBump_ResetsCallCap() public {
+        guard.setMaxCallsPerEpoch(1);
+        assertTrue(_willPayAs(alice, _validCtx(alice)));
+        ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
+        assertEq(uint8(_reason(ctx2)), uint8(PharosQuotaGuard.RejectReason.CallCapReached));
+
+        guard.bumpEpoch();
+        ISponsor.PaymentContext memory ctx3 = _validCtx(alice);
+        assertTrue(_willPayAs(alice, ctx3));
+        (, , uint256 callCount) = guard.senderState(alice);
+        assertEq(callCount, 1);
+    }
+
+    function test_StaleEpochState_ReadsAsFresh() public {
+        guard.setSenderQuota(alice, 0.00015 ether);
+        assertTrue(_willPayAs(alice, _validCtx(alice)));
+        assertEq(_consumed(alice), 100_000 * 1 gwei);
+
+        guard.bumpEpoch();
+        // Stored state still shows the old epoch (lazy reset)...
+        (uint256 stateEpoch, uint256 consumedWei,) = guard.senderState(alice);
+        assertEq(stateEpoch, 0);
+        assertEq(consumedWei, 100_000 * 1 gwei);
+        // ...but evaluation treats the sender as fresh: full quota remaining.
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
+        (bool approved,, , uint256 remaining) = guard.evaluate(ctx);
+        assertTrue(approved);
+        assertEq(remaining, 0.00015 ether);
+    }
+
+    function test_Deterministic_AcrossTimeAndBlock() public {
+        ISponsor.PaymentContext memory ctx = _validCtx(alice);
+        (bool approvedBefore, PharosQuotaGuard.RejectReason reasonBefore,,) = guard.evaluate(ctx);
+        assertTrue(approvedBefore);
+        assertEq(uint8(reasonBefore), uint8(PharosQuotaGuard.RejectReason.None));
+
+        // A year of wall-clock time and 100k blocks must not change the decision:
+        // willPay reads no block.timestamp / block.number / blockhash.
+        vm.warp(block.timestamp + 365 days);
+        vm.roll(block.number + 100_000);
+
+        (bool approvedAfter, PharosQuotaGuard.RejectReason reasonAfter,,) = guard.evaluate(ctx);
+        assertEq(approvedAfter, approvedBefore);
+        assertEq(uint8(reasonAfter), uint8(reasonBefore));
         assertTrue(_willPayAs(alice, ctx));
 
-        vm.warp(block.timestamp + 61);
-        ISponsor.PaymentContext memory ctx2 = _validCtx(alice);
-        assertTrue(_willPayAs(alice, ctx2));
-        assertEq(guard.voucherNonce(alice), 2);
+        // A reject decision is equally stable across time.
+        ISponsor.PaymentContext memory badCtx = _baseCtx(alice); // no voucher
+        vm.warp(block.timestamp + 365 days);
+        vm.roll(block.number + 100_000);
+        assertEq(uint8(_reason(badCtx)), uint8(PharosQuotaGuard.RejectReason.VoucherRequired));
+        assertFalse(_willPayAs(alice, badCtx));
     }
 
     function test_VoucherSignerRotation() public {
@@ -385,7 +545,7 @@ contract PharosQuotaGuardTest is Test {
         // New signer's voucher approves.
         ISponsor.PaymentContext memory ctx2 = _baseCtx(alice);
         ctx2.payerData = _signVoucher(
-            alice, address(target), MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(alice), newPk
+            alice, address(target), MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(alice), newPk
         );
         assertTrue(_willPayAs(alice, ctx2));
     }
@@ -402,6 +562,118 @@ contract PharosQuotaGuardTest is Test {
         ISponsor.PaymentContext memory ctx = _validCtx(alice);
         ctx.calls[0].value = 0.5 ether;
         assertTrue(_willPayAs(alice, ctx));
+    }
+
+    // -------------------------------------------------------------------------
+    // SponsorRegistry wiring
+    // -------------------------------------------------------------------------
+
+    function test_Registry_SetVaultMaxGasPrice() public {
+        guard.setVaultMaxGasPrice(10 gwei);
+        assertEq(registry.maxGasPriceOf(address(guard)), 10 gwei);
+    }
+
+    function test_Registry_FundAndLock() public {
+        vm.deal(address(this), 10 ether);
+        guard.setVaultMaxGasPrice(10 gwei);
+        guard.fundAndLock{value: 2 ether}();
+        assertEq(registry.lockedBalanceOf(address(guard)), 2 ether);
+        assertEq(guard.lockedBalance(), 2 ether);
+        assertEq(address(guard).balance, 0); // funds went to the registry, not held
+    }
+
+    function test_Registry_RequestVaultExit() public {
+        vm.deal(address(this), 10 ether);
+        guard.fundAndLock{value: 2 ether}();
+        guard.requestVaultExit();
+        assertEq(registry.lockedBalanceOf(address(guard)), 0);
+        (uint256 amount, uint256 readyBlock) = registry.withdrawalOf(address(guard));
+        assertEq(amount, 2 ether);
+        assertEq(readyBlock, block.number + 256);
+    }
+
+    function test_Registry_ClaimVaultExit_SweepsToOwner() public {
+        vm.deal(address(this), 10 ether);
+        guard.fundAndLock{value: 2 ether}();
+        guard.requestVaultExit();
+
+        // Too early: the registry refuses the claim.
+        vm.expectRevert("MockRegistry: exit not ready");
+        guard.claimVaultExit();
+
+        vm.roll(block.number + 256);
+        uint256 ownerBefore = address(this).balance;
+        guard.claimVaultExit();
+        assertEq(address(this).balance, ownerBefore + 2 ether);
+        assertEq(address(guard).balance, 0);
+        (uint256 amount,) = registry.withdrawalOf(address(guard));
+        assertEq(amount, 0);
+    }
+
+    function test_Registry_VaultStatus() public {
+        vm.deal(address(this), 10 ether);
+        guard.setVaultMaxGasPrice(10 gwei);
+        guard.fundAndLock{value: 2 ether}();
+        (uint256 lockedWei, uint256 capWei, uint256 pendingWei, uint256 readyBlock) = guard.vaultStatus();
+        assertEq(lockedWei, 2 ether);
+        assertEq(capWei, 10 gwei);
+        assertEq(pendingWei, 0);
+        assertEq(readyBlock, 0);
+
+        guard.requestVaultExit();
+        (lockedWei, capWei, pendingWei, readyBlock) = guard.vaultStatus();
+        assertEq(lockedWei, 0);
+        assertEq(pendingWei, 2 ether);
+        assertEq(readyBlock, block.number + 256);
+    }
+
+    function test_Receive_AcceptsPlainTransfer_AndSweep() public {
+        vm.deal(address(this), 10 ether);
+        (bool ok,) = payable(address(guard)).call{value: 0.5 ether}("");
+        assertTrue(ok);
+        assertEq(address(guard).balance, 0.5 ether);
+
+        guard.sweep(payable(bob));
+        assertEq(bob.balance, 0.5 ether);
+        assertEq(address(guard).balance, 0);
+    }
+
+    function test_VaultFunctions_OnlyOwner() public {
+        vm.deal(bob, 10 ether);
+        bytes memory notOwner = bytes("PharosQuotaGuard: caller is not the owner");
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.setVaultMaxGasPrice(10 gwei);
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.fundAndLock{value: 1 ether}();
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.requestVaultExit();
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.claimVaultExit();
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.sweep(payable(bob));
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.bumpEpoch();
+
+        vm.prank(bob);
+        vm.expectRevert(notOwner);
+        guard.setMaxCallsPerEpoch(1);
+    }
+
+    function test_Constructor_ZeroRegistryReverts() public {
+        vm.expectRevert("PharosQuotaGuard: registry is zero");
+        new PharosQuotaGuard(address(this), signer, address(0), 100, 0.01 ether, 0);
     }
 
     // -------------------------------------------------------------------------
@@ -457,11 +729,11 @@ contract PharosQuotaGuardTest is Test {
         address carol = makeAddr("carol"); // never given a quota
         ISponsor.PaymentContext memory ctx = _baseCtx(carol);
         ctx.payerData = _signVoucher(
-            carol, address(target), MockTarget.execute.selector, block.timestamp + 3600, guard.voucherNonce(carol), SIGNER_PK
+            carol, address(target), MockTarget.execute.selector, guard.epoch(), guard.voucherNonce(carol), SIGNER_PK
         );
         assertEq(uint8(_reason(ctx)), uint8(PharosQuotaGuard.RejectReason.QuotaExceeded));
         assertFalse(_willPayAs(carol, ctx));
         // Alice's quota is untouched by carol's attempt.
-        assertEq(guard.spentInPeriod(alice), 0);
+        assertEq(_consumed(alice), 0);
     }
 }
