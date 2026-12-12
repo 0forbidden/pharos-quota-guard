@@ -245,9 +245,21 @@ satisfies.)
   ReferenceApp `run(uint256)` allowlisted (selector `0xa444f5e9`, gas cap 200,000) —
   tx [`0x65013972e722a21feba73522ff435a31fcf226d7306a7f53a522e5a110c7e484`](https://atlantic.pharosscan.xyz/tx/0x65013972e722a21feba73522ff435a31fcf226d7306a7f53a522e5a110c7e484),
   `allowed` = true. `supportsInterface(0x1e0cf379)` = true, `0xffffffff` = false.
-- **Status:** deployed + configured, **awaiting vault funding** (~205 PROS at the
-  10 gwei cap). Sender quotas are set once senders are funded. Source verified on
-  atlantic.pharosscan.xyz 2026-12-11 (Exact Match, solc v0.8.30, optimization off):
+- **Status:** **FUNDED + LIVE.** The Pharos team verified the three fixes and
+  locked **205 PROS** via `SponsorRegistry.lockFor` on 2026-12-12 — tx
+  [`0xe5ae8b840777865dbda83304a607fe3fe73b948c1f1c64dc550309a1e170f028`](https://atlantic.pharosscan.xyz/tx/0xe5ae8b840777865dbda83304a607fe3fe73b948c1f1c64dc550309a1e170f028),
+  block 34503307 (200 PROS floor at the 10 gwei cap + 5 PROS buffer).
+  First live 0x53 sponsored tx through this sponsor, 2026-12-12: sender
+  `0xcaa90ec554712a18f5c7169e490f909bed4b77a5` (quota 0.02 PROS/epoch, EIP-712
+  voucher) → ReferenceApp `run(1)` — tx
+  [`0x603873094b0b2136705ba2405820d950049360582fa5a1dff6a5a789df112f0a`](https://atlantic.pharosscan.xyz/tx/0x603873094b0b2136705ba2405820d950049360582fa5a1dff6a5a789df112f0a),
+  block 34504189, gasUsed 134,714 @ 1 gwei; **sender paid 0**, vault settled
+  0.000134714 PROS (locked balance 205 → 204.999865286), quota debited the
+  worst-case reserve 0.002 PROS, voucher nonce consumed. Boundary evidence:
+  the same call without a voucher was rejected (sender paid) — tx
+  [`0xb76f4efc3c3dcea46d6d2aa28f972a59cd46435e96a53a00c263b2f9131b2863`](https://atlantic.pharosscan.xyz/tx/0xb76f4efc3c3dcea46d6d2aa28f972a59cd46435e96a53a00c263b2f9131b2863).
+  Source verified on atlantic.pharosscan.xyz 2026-12-11 (Exact Match, solc
+  v0.8.30, optimization off):
   [contract page](https://atlantic.pharosscan.xyz/address/0xa438cebe0dE7ECF6b35766CeddB6235d28578e37#code).
 
 ### v1 — superseded
