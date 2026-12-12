@@ -341,9 +341,11 @@ RESEARCH.md                 # protocol research incl. §13 (official spec, warmu
 - [x] Step 2 boundary exercises against ChallengeSponsor (both katas `allPassed`;
       B control `0x9888a126…b6de`)
 - [x] v1 deployed on Atlantic (superseded — see above; never funded)
-- [ ] v2 redeploy on Atlantic + `setVaultMaxGasPrice(10 gwei)` + allowlist/quotas
-- [ ] Source verification on atlantic.pharosscan.xyz
-- [ ] Reply to the Pharos team with the v2 address (before 16 Dec 2026 23:59 UTC+8)
-- [ ] Vault funding (~205 PROS at the 10 gwei cap) once approved
-- [ ] Submission video (< 5 min, narrated) and boundary table with tx hashes
+- [x] v2 redeploy on Atlantic + `setVaultMaxGasPrice(10 gwei)` + allowlist/quotas
+- [x] Source verification on atlantic.pharosscan.xyz (Exact Match, 2026-12-11)
+- [x] Reply to the Pharos team with the v2 address (sent 2026-12-11)
+- [x] Vault funding: 205 PROS locked by the Pharos team (2026-12-12)
+- [x] Live sponsored tx through the guard + rejection boundary (2026-12-12)
+- [x] Boundary table with tx hashes — see [SUBMISSION_PROOF.md](SUBMISSION_PROOF.md)
+- [ ] Submission video (< 5 min, narrated) and form
       (submissions close 19 Dec 2026 23:59 UTC+8)
