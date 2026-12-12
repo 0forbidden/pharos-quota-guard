@@ -297,6 +297,32 @@ through PharosQuotaGuard itself.
   README "Live deployment" section; state reads recorded at the time
   (blocks 34504187 / 34504193).
 
+### 5.1 Live boundary suite through the guard (2026-12-12)
+
+Every policy branch, exercised live against the funded guard the same night.
+Rejections: status REVERTED, sender pays, quota/nonce untouched. Approvals:
+sender pays 0, vault settles actual gas, quota debited the 0.002 PROS reserve.
+
+| Case | Tx | Outcome |
+| --- | --- | --- |
+| Voucher replay (nonce 0 reused) | [`0xc582a708…`](https://atlantic.pharosscan.xyz/tx/0xc582a7080db1773012351d821b2320efdce5736ee3acc8100d03a4012ddb6bd5) | rejected, sender −0.000049948 |
+| Gas cap (gasLimit 300,000 > cap 200,000, valid voucher) | [`0x659c13ee…`](https://atlantic.pharosscan.xyz/tx/0x659c13ee8fc245caa302ace2e8efbe8d92e5d99ff2be7c357d887fde33782119) | rejected, sender −0.000036692 |
+| Non-allowlisted selector `0xdeadbeef` (valid voucher for it) | [`0xd3f46346…`](https://atlantic.pharosscan.xyz/tx/0xd3f46346172e9fa74b5346810f000173a0072b7f6b3ebf671b4de6f7fd2cd75f) | rejected, sender −0.000031965 |
+| Approve-then-revert `run(0)` | [`0x0dff3aec…`](https://atlantic.pharosscan.xyz/tx/0x0dff3aecd7ed58ac3247456bf5955c240856df8683752868c6e7eea6a6ffb67c) | REVERTED, sender paid 0, payer bore gasUsed 83,413, quota spent |
+| Warm-slot success `run(1)` | [`0xd062a916…`](https://atlantic.pharosscan.xyz/tx/0xd062a9162d1dd56ca4221244314b382bedbd50d53b1a6edd10404c99c4f748c6) | SUCCESS, gasUsed 83,446 (vs 134,714 cold), sender paid 0 |
+| Parallel sends A + B | A [`0xa8a1e8d9…`](https://atlantic.pharosscan.xyz/tx/0xa8a1e8d99bd477dcef00b1eaa2da8be9ea964b057856664ba1f2ed5fa1231487) block 34505171 · B [`0xeb5a3ab5…`](https://atlantic.pharosscan.xyz/tx/0xeb5a3ab5479ac8ee5a5007d4597b4ae0d0d11d93037a74db9eebb95de9638baf) block 34505168 | both SUCCESS, both senders paid 0 — no payer serialization |
+| Quota exhaustion (quota cut to 0.005 < consumed 0.008 + reserve 0.002) | [`0xfcae6a1e…`](https://atlantic.pharosscan.xyz/tx/0xfcae6a1ef3eaa695c48569b0e4ced3796c3d06a973426648e97a27b6243b3db2) | rejected, sender −0.000067538 (quota restored to 0.02 after) |
+| Epoch bump | [`0xbb664845…`](https://atlantic.pharosscan.xyz/tx/0xbb66484569637ac17fd8c43a8b2deaf05b38ec9406de4655b7c500fa1cbe0657) | epoch 0 → 1 |
+| Wrong-epoch voucher (epoch 0 after bump) | [`0xc16a3ed8…`](https://atlantic.pharosscan.xyz/tx/0xc16a3ed86bf761969198f1074c6ca0475d4dfd6af14bc8da7d14e675c6f8df17) | rejected, sender −0.000047426 |
+| Fresh-epoch success (quota reset) | [`0xa59265d5…`](https://atlantic.pharosscan.xyz/tx/0xa59265d58c027133ea48c16d7aea16391cf707591de963cb6ac4b4d242aa250d) | SUCCESS, gasUsed 102,919, sender paid 0 |
+
+Final state after the suite: epoch 1; A consumed 0.002 / callCount 1 (reset
+proven); B consumed 0.002 / callCount 1; vault 204.999377368 PROS (total
+settled across all live tests ≈ 0.00062 PROS). The three fee-rule distinctions
+from the challenge hub — approved = sponsor pays, application revert = quota
+spent + payer charged, rejected = sender charged — are each demonstrated
+through this guard, not only against ChallengeSponsor.
+
 ## 6. Engineering notes
 
 - **First-call gas weight (OOG lesson).** The first voucher-bearing call

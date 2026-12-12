@@ -157,6 +157,24 @@ with no dependence on block time.
 
 To run allowlist-only (no vouchers), the owner calls `setVouchersRequired(false)`.
 
+## Quickstart — deploy your own guard (5 minutes)
+
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+forge build && forge test        # 47 tests, all passing
+DEPLOYER_PK=0x... SENDER=0x... ./script/reproduce.sh --dry-run   # preview
+DEPLOYER_PK=0x... SENDER=0x... ./script/reproduce.sh             # deploy + configure
+```
+
+`script/reproduce.sh` deploys the guard (owner = voucher signer = deployer),
+sets the registry cap (10 gwei), allowlists ReferenceApp `run(uint256)` with a
+200,000 gas cap, and grants `SENDER` a 0.02 PROS/epoch quota — the exact
+sequence used for the live instance. Then fund the vault via
+`SponsorRegistry.lockFor(guard)` and issue EIP-712 vouchers (see
+[SUBMISSION_PROOF.md](SUBMISSION_PROOF.md) §7 for the voucher format and a
+complete sponsored-send example). All parameters are env-overridable; run
+with `--dry-run` to see every command first (keys are masked in the output).
+
 ## Build & test
 
 ```bash
